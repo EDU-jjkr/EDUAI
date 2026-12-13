@@ -1410,3 +1410,58 @@ export const deleteTopic = async (req: AuthRequest, res: Response, next: NextFun
     next(error)
   }
 }
+
+// Phase 4: per-slide visual repair (replace/regenerate/remove/switch).
+// Delegates resolution to ai-service, persists returned slide visual.
+export const repairDeckSlideVisual = async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const errors = validationResult(req)
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() })
+    }
+    if (!aiClient) {
+      throw new AppError('AI service not configured', 503, 'AI_SERVICE_NOT_CONFIGURED')
+    }
+    const { deckId, slideId, action, query: visualQuery, family } = req.body
+    const schoolId = req.user!.school_id || null
+    const currentDeck = await fetchDeckWithSlides(String(deckId), schoolId)
+    if (!currentDeck) {
+      throw new AppError('Deck not found', 404, 'DECK_NOT_FOUND')
+    }
+    const targetSlide = currentDeck.lesson.slides.find((slide) => slide.id === slideId)
+    if (!targetSlide) {
+      throw new AppError('Slide not found', 404, 'DECK_SLIDE_NOT_FOUND')
+    }
+    const { data } = await aiClient.post('/api/deck/slides/visual-repair', {
+      slide: targetSlide,
+      action,
+      query: visualQuery || null,
+      family: family || null,
+      subject: currentDeck.subject || '',
+    })
+    const repairedSlide = data?.slide
+    if (!repairedSlide) {
+      throw new AppError('Visual repair failed', 502, 'VISUAL_REPAIR_FAILED')
+    }
+    const nextSlides = currentDeck.lesson.slides.map((slide) =>
+      slide.id === slideId ? { ...slide, ...repairedSlide, id: slide.id } : slide,
+    )
+    const normalizedLesson = normalizeLessonDeck({
+      lesson: { meta: currentDeck.lesson.meta, structure: currentDeck.lesson.structure, slides: nextSlides },
+    }, {
+      subject: currentDeck.subject,
+      gradeLevel: currentDeck.grade_level,
+      topic: currentDeck.lesson.meta.topic,
+      title: currentDeck.title,
+      theme: currentDeck.lesson.meta.theme,
+    })
+    const updatedDeck = await updateStructuredDeck({
+      deckId: String(deckId),
+      title: currentDeck.title,
+      lesson: normalizedLesson,
+    })
+    res.json(buildCanonicalDeckResponse(updatedDeck, normalizedLesson))
+  } catch (error) {
+    next(error)
+  }
+}
