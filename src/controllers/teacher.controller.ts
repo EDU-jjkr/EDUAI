@@ -132,6 +132,25 @@ function assertOriginalSlidesPreserved(
   }
 }
 
+function isPlaceholderOrEmptyDeck(
+  slides: Array<{ content?: string | null }> | undefined | null
+): boolean {
+  if (!Array.isArray(slides) || slides.length === 0) {
+    return true
+  }
+
+  return slides.some((slide) => {
+    const normalized = (slide?.content || '').trim().toLowerCase()
+    if (!normalized) {
+      return true
+    }
+    return (
+      normalized.includes('content generation in progress. please regenerate this slide.') ||
+      normalized.endsWith('content placeholder')
+    )
+  })
+}
+
 export const generateDeck = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const errors = validationResult(req)
@@ -176,7 +195,7 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
 
       if (existingDeck.rows.length > 0) {
         const cachedDeck = await fetchDeckWithSlides(existingDeck.rows[0].id, schoolId)
-        if (cachedDeck) {
+        if (cachedDeck && !isPlaceholderOrEmptyDeck(cachedDeck.slides)) {
           return res.json(cachedDeck)
         }
       }
@@ -209,8 +228,13 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       })
     } catch (aiError: any) {
       console.error('AI service error:', aiError.response?.data || aiError.message)
+      const detail = aiError.response?.data?.detail || aiError.response?.data?.message
+      const fallbackMessage =
+        aiError.code === 'ECONNABORTED' || aiError.code === 'ETIMEDOUT'
+          ? 'Deck generation timed out. Please try again.'
+          : 'AI service temporarily unavailable. Please try again later.'
       throw new AppError(
-        aiError.response?.data?.detail || 'AI service temporarily unavailable. Please try again later.',
+        detail || fallbackMessage,
         503,
         'AI_SERVICE_ERROR'
       )
@@ -226,6 +250,15 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       title: aiResponse.data?.title || topicsArray.join(', '),
       theme: resolvedTheme,
     })
+
+    if (isPlaceholderOrEmptyDeck(lesson.slides)) {
+      throw new AppError(
+        'Deck generation failed because slide content could not be generated. Please try again.',
+        502,
+        'AI_GENERATION_INCOMPLETE'
+      )
+    }
+
     const deckTitle = aiResponse.data?.title || lesson.meta.topic
 
     const deck = await insertStructuredDeck({

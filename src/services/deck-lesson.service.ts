@@ -61,6 +61,7 @@ export interface PracticeMetadata {
 export interface LessonSlide {
   id?: string
   title: string
+  headline?: string | null
   content: string
   order: number
   slideType: string
@@ -228,6 +229,7 @@ function extractVisualConfig(rawVisualConfig: unknown): Record<string, any> | nu
 
 function buildStructuredSlideMetadata(slide: LessonSlide): Record<string, any> | null {
   const structuredMetadata = {
+    ...(slide.headline ? { headline: slide.headline } : {}),
     clusterId: slide.clusterId ?? null,
     pedagogicalRole: slide.pedagogicalRole ?? null,
     instructionalGoal: slide.instructionalGoal ?? null,
@@ -280,9 +282,12 @@ function normalizeSlide(rawSlide: any, index: number, fallbackRow?: any): Lesson
   const structuredMetadata = extractStructuredSlideMetadata(fallbackRow?.visual_config)
   const visual: SlideVisual | null = rawSlide?.visual ?? structuredMetadata?.visual ?? null
 
+  const resolvedHeadline = rawSlide?.headline ?? structuredMetadata?.headline ?? null
+
   return {
     id: rawSlide?.id ?? fallbackRow?.id,
     title: String(rawSlide?.title ?? fallbackRow?.title ?? `Slide ${order}`),
+    ...(resolvedHeadline ? { headline: String(resolvedHeadline) } : {}),
     content: normalizeSlideContent(rawSlide?.content, fallbackRow?.content),
     order,
     slideType: String(rawSlide?.slideType ?? rawSlide?.slide_type ?? fallbackRow?.slide_type ?? 'CONCEPT'),

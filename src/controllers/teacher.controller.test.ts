@@ -36,6 +36,7 @@ import { query } from '../config/database'
 import {
   buildCanonicalDeckResponse,
   fetchDeckWithSlides,
+  insertStructuredDeck,
   normalizeLessonDeck,
   updateStructuredDeck,
 } from '../services/deck-lesson.service'
@@ -43,6 +44,7 @@ import {
 const mockedAxios = axios as jest.Mocked<typeof axios>
 const mockedQuery = query as jest.MockedFunction<typeof query>
 const mockedFetchDeckWithSlides = fetchDeckWithSlides as jest.MockedFunction<typeof fetchDeckWithSlides>
+const mockedInsertStructuredDeck = insertStructuredDeck as jest.MockedFunction<typeof insertStructuredDeck>
 const mockedNormalizeLessonDeck = normalizeLessonDeck as jest.MockedFunction<typeof normalizeLessonDeck>
 const mockedUpdateStructuredDeck = updateStructuredDeck as jest.MockedFunction<typeof updateStructuredDeck>
 const mockedBuildCanonicalDeckResponse = buildCanonicalDeckResponse as jest.MockedFunction<typeof buildCanonicalDeckResponse>
@@ -735,6 +737,110 @@ describe('teacher.controller delete handlers', () => {
       message: 'Lesson plan not found',
       status: 404,
       code: 'LESSON_PLAN_NOT_FOUND',
+    }))
+  })
+})
+
+describe('teacher.controller generateDeck error and fake-deck guards', () => {
+  const originalEnv = process.env
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    process.env = {
+      ...originalEnv,
+      AI_SERVICE_URL: 'http://localhost:8000',
+      AI_SERVICE_TIMEOUT: '15000',
+    }
+  })
+
+  afterAll(() => {
+    process.env = originalEnv
+  })
+
+  it('rejects placeholder slide content from AI service without saving a fake deck', async () => {
+    const req = {
+      body: {
+        topics: ['Motion in One Dimension'],
+        subject: 'Physics',
+        gradeLevel: '9',
+        chapter: 'Kinematics',
+        forceRegenerate: true,
+      },
+      user: {
+        id: 'teacher_1',
+        school_id: null,
+      },
+    } as any
+    const res = {
+      json: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+    } as any
+    const next = jest.fn()
+
+    mockedAxios.post.mockResolvedValue({
+      data: {
+        title: 'Motion in One Dimension',
+        slides: [{ title: 'Why Motion Matters', content: 'Content generation in progress. Please regenerate this slide.' }],
+      },
+    } as any)
+    mockedNormalizeLessonDeck.mockReturnValue({
+      meta: { topic: 'Motion in One Dimension', grade: '9', subject: 'Physics', standards: [], theme: 'default', pedagogical_model: 'I_DO_WE_DO_YOU_DO' },
+      structure: { learning_objectives: [], vocabulary: [], prerequisites: [], bloom_progression: [] },
+      slides: [{
+        title: 'Why Motion Matters',
+        content: 'Content generation in progress. Please regenerate this slide.',
+        order: 1,
+        slideType: 'INTRODUCTION',
+        bloom_level: 'REMEMBER',
+      }],
+    } as any)
+
+    const { generateDeck } = await import('./teacher.controller')
+    await generateDeck(req, res, next)
+
+    expect(mockedInsertStructuredDeck).not.toHaveBeenCalled()
+    expect(res.json).not.toHaveBeenCalled()
+    expect(next.mock.calls[0][0]).toEqual(expect.objectContaining({
+      status: 502,
+      code: 'AI_GENERATION_INCOMPLETE',
+    }))
+  })
+
+  it('forwards AI service detail errors cleanly when generation fails', async () => {
+    const req = {
+      body: {
+        topics: ['Motion in One Dimension'],
+        subject: 'Physics',
+        gradeLevel: '9',
+      },
+      user: {
+        id: 'teacher_1',
+        school_id: null,
+      },
+    } as any
+    const res = {
+      json: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+    } as any
+    const next = jest.fn()
+
+    mockedAxios.post.mockRejectedValue({
+      response: {
+        data: {
+          detail: 'Pipeline failed: OpenAI API error: 401 invalid_api_key',
+        },
+      },
+    })
+
+    const { generateDeck } = await import('./teacher.controller')
+    await generateDeck(req, res, next)
+
+    expect(mockedInsertStructuredDeck).not.toHaveBeenCalled()
+    expect(res.json).not.toHaveBeenCalled()
+    expect(next.mock.calls[0][0]).toEqual(expect.objectContaining({
+      message: 'Pipeline failed: OpenAI API error: 401 invalid_api_key',
+      status: 503,
+      code: 'AI_SERVICE_ERROR',
     }))
   })
 })
