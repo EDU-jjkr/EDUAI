@@ -51,6 +51,17 @@ router.patch(
   ],
   teacherController.switchDeckSlideLayout
 )
+router.patch(
+  '/decks/slide-visual',
+  [
+    body('deckId').trim().notEmpty().withMessage('deckId is required'),
+    body('slideId').trim().notEmpty().withMessage('slideId is required'),
+    body('action').isIn(['replace', 'regenerate', 'remove', 'switch']).withMessage('invalid visual action'),
+    body('query').optional().isString().trim(),
+    body('family').optional().isIn(['photo', 'none']),
+  ],
+  teacherController.repairDeckSlideVisual
+)
 router.delete('/deck/:id', teacherController.deleteDeck)
 
 // Activity Generation

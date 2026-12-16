@@ -132,6 +132,25 @@ function assertOriginalSlidesPreserved(
   }
 }
 
+function isPlaceholderOrEmptyDeck(
+  slides: Array<{ content?: string | null }> | undefined | null
+): boolean {
+  if (!Array.isArray(slides) || slides.length === 0) {
+    return true
+  }
+
+  return slides.some((slide) => {
+    const normalized = (slide?.content || '').trim().toLowerCase()
+    if (!normalized) {
+      return true
+    }
+    return (
+      normalized.includes('content generation in progress. please regenerate this slide.') ||
+      normalized.endsWith('content placeholder')
+    )
+  })
+}
+
 export const generateDeck = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const errors = validationResult(req)
@@ -176,7 +195,7 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
 
       if (existingDeck.rows.length > 0) {
         const cachedDeck = await fetchDeckWithSlides(existingDeck.rows[0].id, schoolId)
-        if (cachedDeck) {
+        if (cachedDeck && !isPlaceholderOrEmptyDeck(cachedDeck.slides)) {
           return res.json(cachedDeck)
         }
       }
@@ -209,8 +228,13 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       })
     } catch (aiError: any) {
       console.error('AI service error:', aiError.response?.data || aiError.message)
+      const detail = aiError.response?.data?.detail || aiError.response?.data?.message
+      const fallbackMessage =
+        aiError.code === 'ECONNABORTED' || aiError.code === 'ETIMEDOUT'
+          ? 'Deck generation timed out. Please try again.'
+          : 'AI service temporarily unavailable. Please try again later.'
       throw new AppError(
-        aiError.response?.data?.detail || 'AI service temporarily unavailable. Please try again later.',
+        detail || fallbackMessage,
         503,
         'AI_SERVICE_ERROR'
       )
@@ -226,6 +250,15 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       title: aiResponse.data?.title || topicsArray.join(', '),
       theme: resolvedTheme,
     })
+
+    if (isPlaceholderOrEmptyDeck(lesson.slides)) {
+      throw new AppError(
+        'Deck generation failed because slide content could not be generated. Please try again.',
+        502,
+        'AI_GENERATION_INCOMPLETE'
+      )
+    }
+
     const deckTitle = aiResponse.data?.title || lesson.meta.topic
 
     const deck = await insertStructuredDeck({
@@ -1406,6 +1439,61 @@ export const deleteTopic = async (req: AuthRequest, res: Response, next: NextFun
     const schoolId = req.user!.school_id || null
     await query('DELETE FROM topics WHERE id = $1 AND school_id = $2', [id, schoolId])
     res.json({ message: 'Topic deleted successfully' })
+  } catch (error) {
+    next(error)
+  }
+}
+
+// Phase 4: per-slide visual repair (replace/regenerate/remove/switch).
+// Delegates resolution to ai-service, persists returned slide visual.
+export const repairDeckSlideVisual = async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const errors = validationResult(req)
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() })
+    }
+    if (!aiClient) {
+      throw new AppError('AI service not configured', 503, 'AI_SERVICE_NOT_CONFIGURED')
+    }
+    const { deckId, slideId, action, query: visualQuery, family } = req.body
+    const schoolId = req.user!.school_id || null
+    const currentDeck = await fetchDeckWithSlides(String(deckId), schoolId)
+    if (!currentDeck) {
+      throw new AppError('Deck not found', 404, 'DECK_NOT_FOUND')
+    }
+    const targetSlide = currentDeck.lesson.slides.find((slide) => slide.id === slideId)
+    if (!targetSlide) {
+      throw new AppError('Slide not found', 404, 'DECK_SLIDE_NOT_FOUND')
+    }
+    const { data } = await aiClient.post('/api/deck/slides/visual-repair', {
+      slide: targetSlide,
+      action,
+      query: visualQuery || null,
+      family: family || null,
+      subject: currentDeck.subject || '',
+    })
+    const repairedSlide = data?.slide
+    if (!repairedSlide) {
+      throw new AppError('Visual repair failed', 502, 'VISUAL_REPAIR_FAILED')
+    }
+    const nextSlides = currentDeck.lesson.slides.map((slide) =>
+      slide.id === slideId ? { ...slide, ...repairedSlide, id: slide.id } : slide,
+    )
+    const normalizedLesson = normalizeLessonDeck({
+      lesson: { meta: currentDeck.lesson.meta, structure: currentDeck.lesson.structure, slides: nextSlides },
+    }, {
+      subject: currentDeck.subject,
+      gradeLevel: currentDeck.grade_level,
+      topic: currentDeck.lesson.meta.topic,
+      title: currentDeck.title,
+      theme: currentDeck.lesson.meta.theme,
+    })
+    const updatedDeck = await updateStructuredDeck({
+      deckId: String(deckId),
+      title: currentDeck.title,
+      lesson: normalizedLesson,
+    })
+    res.json(buildCanonicalDeckResponse(updatedDeck, normalizedLesson))
   } catch (error) {
     next(error)
   }

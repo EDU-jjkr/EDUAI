@@ -8,6 +8,29 @@ export interface VisualMetadata {
   reasoning?: string | null
 }
 
+export interface VisualAsset {
+  status: 'ready' | 'failed' | 'skipped' | 'pending' | string
+  url?: string | null
+  provider?: string | null
+  providerId?: string | null
+  attribution?: string | null
+  width?: number | null
+  height?: number | null
+  failureReason?: string | null
+}
+
+export interface SlideVisual {
+  family: string
+  layoutId?: string | null
+  sourceStrategy: string
+  prompt?: string | null
+  query?: string | null
+  caption?: string | null
+  altText?: string | null
+  aspectRatio?: string | null
+  asset?: VisualAsset | null
+}
+
 export interface ContentBlock {
   type: string
   text?: string | null
@@ -38,6 +61,7 @@ export interface PracticeMetadata {
 export interface LessonSlide {
   id?: string
   title: string
+  headline?: string | null
   content: string
   order: number
   slideType: string
@@ -45,7 +69,9 @@ export interface LessonSlide {
   objective?: string | null
   speakerNotes?: string | null
   imageQuery?: string | null
+  imageUrl?: string | null
   visualMetadata?: VisualMetadata | null
+  visual?: SlideVisual | null
   clusterId?: string | null
   pedagogicalRole?: 'hook' | 'explain_core' | 'explain_deepen' | 'worked_example' | 'compare_example' | 'guided_practice' | 'independent_practice' | 'summary' | null
   instructionalGoal?: string | null
@@ -203,6 +229,7 @@ function extractVisualConfig(rawVisualConfig: unknown): Record<string, any> | nu
 
 function buildStructuredSlideMetadata(slide: LessonSlide): Record<string, any> | null {
   const structuredMetadata = {
+    ...(slide.headline ? { headline: slide.headline } : {}),
     clusterId: slide.clusterId ?? null,
     pedagogicalRole: slide.pedagogicalRole ?? null,
     instructionalGoal: slide.instructionalGoal ?? null,
@@ -212,6 +239,7 @@ function buildStructuredSlideMetadata(slide: LessonSlide): Record<string, any> |
     density: slide.density ?? null,
     importance: slide.importance ?? null,
     visualIntent: slide.visualIntent ?? null,
+    visual: slide.visual ?? null,
     editingHints: slide.editingHints ?? null,
     practiceMetadata: slide.practiceMetadata ?? null,
   }
@@ -252,18 +280,27 @@ function normalizeContentBlocks(rawContentBlocks: any): ContentBlock[] {
 function normalizeSlide(rawSlide: any, index: number, fallbackRow?: any): LessonSlide {
   const order = Number(rawSlide?.order ?? rawSlide?.slide_order ?? fallbackRow?.slide_order ?? index + 1)
   const structuredMetadata = extractStructuredSlideMetadata(fallbackRow?.visual_config)
+  const visual: SlideVisual | null = rawSlide?.visual ?? structuredMetadata?.visual ?? null
+
+  const resolvedHeadline = rawSlide?.headline ?? structuredMetadata?.headline ?? null
 
   return {
     id: rawSlide?.id ?? fallbackRow?.id,
     title: String(rawSlide?.title ?? fallbackRow?.title ?? `Slide ${order}`),
+    ...(resolvedHeadline ? { headline: String(resolvedHeadline) } : {}),
     content: normalizeSlideContent(rawSlide?.content, fallbackRow?.content),
     order,
     slideType: String(rawSlide?.slideType ?? rawSlide?.slide_type ?? fallbackRow?.slide_type ?? 'CONCEPT'),
     bloom_level: String(rawSlide?.bloom_level ?? rawSlide?.bloomLevel ?? fallbackRow?.bloom_level ?? 'UNDERSTAND'),
     objective: rawSlide?.objective ?? fallbackRow?.objective ?? null,
     speakerNotes: rawSlide?.speakerNotes ?? rawSlide?.speaker_notes ?? fallbackRow?.speaker_notes ?? null,
-    imageQuery: rawSlide?.imageQuery ?? rawSlide?.image_query ?? fallbackRow?.image_query ?? null,
-    visualMetadata: normalizeVisualMetadata(rawSlide?.visualMetadata, fallbackRow),
+    imageQuery: rawSlide?.imageQuery ?? rawSlide?.image_query ?? fallbackRow?.image_query ?? visual?.query ?? null,
+    imageUrl: rawSlide?.imageUrl ?? visual?.asset?.url ?? null,
+    visualMetadata: normalizeVisualMetadata(rawSlide?.visualMetadata, fallbackRow)
+      ?? (visual?.family === 'photo' || visual?.family === 'illustration'
+        ? { visualType: visual.family === 'photo' ? 'stock_photo' : 'illustration', visualConfig: { imageQuery: visual.query ?? null }, generatedBy: visual.asset?.provider ?? null }
+        : null),
+    visual,
     clusterId: rawSlide?.clusterId ?? fallbackRow?.cluster_id ?? structuredMetadata?.clusterId ?? null,
     pedagogicalRole: rawSlide?.pedagogicalRole ?? fallbackRow?.pedagogical_role ?? structuredMetadata?.pedagogicalRole ?? null,
     instructionalGoal: rawSlide?.instructionalGoal ?? fallbackRow?.instructional_goal ?? structuredMetadata?.instructionalGoal ?? null,
