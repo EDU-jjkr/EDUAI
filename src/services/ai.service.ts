@@ -27,6 +27,7 @@ export interface AIBinaryResponse {
 export interface AIRequest {
     route?: string
     payload?: any
+    timeout?: number
 }
 
 /**
@@ -103,7 +104,8 @@ export async function aiGenerateBinary(request: AIRequest): Promise<AIBinaryResp
 
     try {
         const res = await aiClient.post(request.route, request.payload ?? {}, {
-            responseType: 'arraybuffer'
+            responseType: 'arraybuffer',
+            ...(request.timeout ? { timeout: request.timeout } : {}),
         })
         return {
             success: true,

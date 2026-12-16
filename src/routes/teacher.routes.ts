@@ -19,6 +19,7 @@ router.post(
     body('subject').trim().notEmpty().withMessage('Subject is required'),
     body('gradeLevel').trim().notEmpty().withMessage('Grade level is required'),
     body('chapter').optional().trim(),
+    body('engine').optional().isIn(['core', 'gamma', 'advanced']).withMessage('Engine must be core or gamma'),
     // Custom validation to ensure at least one of topics or topic exists
     body().custom((value, { req }) => {
       if (!req.body.topics && !req.body.topic) {

@@ -17,6 +17,14 @@ import {
 
 const AI_SERVICE_URL = process.env.AI_SERVICE_URL
 const AI_SERVICE_TIMEOUT = parseInt(process.env.AI_SERVICE_TIMEOUT || '120000', 10) // 2 minutes for AI generation
+const GAMMA_MAX_SLIDES = 10
+
+function normalizeDeckEngine(rawEngine: unknown): 'core' | 'gamma' {
+  if (typeof rawEngine === 'string' && ['gamma', 'advanced'].includes(rawEngine.trim().toLowerCase())) {
+    return 'gamma'
+  }
+  return 'core'
+}
 
 // Create centralized axios client - DO NOT HARDCODE localhost!
 const aiClient = AI_SERVICE_URL ? axios.create({
@@ -160,10 +168,23 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       return res.status(400).json({ errors: errors.array() })
     }
 
-    const { topics, topic, subject, gradeLevel, chapter, level, theme, additionalInstructions, forceRegenerate = false } = req.body
+    const {
+      topics,
+      topic,
+      subject,
+      gradeLevel,
+      chapter,
+      level,
+      theme,
+      engine,
+      numSlides: requestedNumSlides,
+      additionalInstructions,
+      forceRegenerate = false,
+    } = req.body
     const userId = req.user!.id
     const schoolId = req.user!.school_id || null
     const resolvedTheme = resolveDeckTheme(theme, subject)
+    const requestedEngine = normalizeDeckEngine(engine)
 
     // Handle both formats: topics array (new) or single topic (legacy)
     // Validate topics is an array
@@ -180,22 +201,33 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
     }
 
     // Calculate number of slides: 5 per topic + 1 summary
-    // Per topic: Definition, Details, Basic Q, Hard Q, Olympiad Q
-    const numSlides = topicsArray.length * 5 + 1
+    // Enforce strict max 10 slides per generation when Gamma AI (Advanced Engine) is selected
+    const baseNumSlides = topicsArray.length * 5 + 1
+    const parsedRequestedSlides =
+      typeof requestedNumSlides === 'number' && Number.isFinite(requestedNumSlides) && requestedNumSlides > 0
+        ? Math.floor(requestedNumSlides)
+        : baseNumSlides
+    const numSlides = requestedEngine === 'gamma'
+      ? Math.min(parsedRequestedSlides, GAMMA_MAX_SLIDES)
+      : baseNumSlides
 
-    // 1. Check for existing deck (Smart Caching) - match by source_chapter
+    // 1. Check for existing deck (Smart Caching) - match by source_chapter and engine
     // Skip caching for differentiated levels (SUPPORT, EXTENSION) - only cache CORE
     const shouldUseCache = !forceRegenerate && chapter && (!level || level === 'CORE')
 
     if (shouldUseCache) {
       const existingDeck = await query(
-        'SELECT * FROM decks WHERE created_by = $1 AND subject = $2 AND grade_level = $3 AND source_chapter = $4 ORDER BY created_at DESC LIMIT 1',
+        'SELECT * FROM decks WHERE created_by = $1 AND subject = $2 AND grade_level = $3 AND source_chapter = $4 ORDER BY created_at DESC LIMIT 5',
         [userId, subject, gradeLevel, chapter]
       )
 
-      if (existingDeck.rows.length > 0) {
-        const cachedDeck = await fetchDeckWithSlides(existingDeck.rows[0].id, schoolId)
-        if (cachedDeck && !isPlaceholderOrEmptyDeck(cachedDeck.slides)) {
+      for (const row of existingDeck.rows) {
+        const cachedDeck = await fetchDeckWithSlides(row.id, schoolId)
+        if (!cachedDeck || isPlaceholderOrEmptyDeck(cachedDeck.slides)) {
+          continue
+        }
+        const cachedEngine = normalizeDeckEngine(cachedDeck.meta?.engine)
+        if (cachedEngine === requestedEngine) {
           return res.json(cachedDeck)
         }
       }
@@ -210,6 +242,10 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       )
     }
 
+    const requestTimeout = requestedEngine === 'gamma'
+      ? Math.max(AI_SERVICE_TIMEOUT, parseInt(process.env.GAMMA_SERVICE_TIMEOUT || '180000', 10))
+      : AI_SERVICE_TIMEOUT
+
     // Call AI service with structured prompt for topics
     let aiResponse
     try {
@@ -219,12 +255,13 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
         gradeLevel,
         chapter,
         numSlides,
+        engine: requestedEngine,
         level: level || 'CORE', // Pass differentiation level (SUPPORT, CORE, EXTENSION)
         theme: resolvedTheme,
         additionalInstructions,
         structuredFormat: true, // Signal to use new structured format
       }, {
-        timeout: AI_SERVICE_TIMEOUT
+        timeout: requestTimeout
       })
     } catch (aiError: any) {
       console.error('AI service error:', aiError.response?.data || aiError.message)
@@ -278,6 +315,7 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       gradeLevel,
       chapter,
       numSlides,
+      engine: requestedEngine,
     })
 
     res.json(buildCanonicalDeckResponse(deck, lesson))
