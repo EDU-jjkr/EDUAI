@@ -61,6 +61,7 @@ export interface PracticeMetadata {
 export interface LessonSlide {
   id?: string
   title: string
+  headline?: string | null
   content: string
   order: number
   slideType: string
@@ -69,6 +70,7 @@ export interface LessonSlide {
   speakerNotes?: string | null
   imageQuery?: string | null
   imageUrl?: string | null
+  gammaImageUrl?: string | null
   visualMetadata?: VisualMetadata | null
   visual?: SlideVisual | null
   clusterId?: string | null
@@ -84,6 +86,8 @@ export interface LessonSlide {
   practiceMetadata?: PracticeMetadata | null
 }
 
+export type DeckEngine = 'core' | 'gamma'
+
 export interface LessonMetadata {
   lesson_id?: string
   topic: string
@@ -92,6 +96,12 @@ export interface LessonMetadata {
   standards?: string[]
   theme?: string
   pedagogical_model?: string
+  engine?: DeckEngine
+  gammaId?: string | null
+  gammaUrl?: string | null
+  gammaEmbedUrl?: string | null
+  exportUrl?: string | null
+  gammaSlideImages?: string[]
   created_at?: string
 }
 
@@ -228,6 +238,7 @@ function extractVisualConfig(rawVisualConfig: unknown): Record<string, any> | nu
 
 function buildStructuredSlideMetadata(slide: LessonSlide): Record<string, any> | null {
   const structuredMetadata = {
+    ...(slide.headline ? { headline: slide.headline } : {}),
     clusterId: slide.clusterId ?? null,
     pedagogicalRole: slide.pedagogicalRole ?? null,
     instructionalGoal: slide.instructionalGoal ?? null,
@@ -280,9 +291,12 @@ function normalizeSlide(rawSlide: any, index: number, fallbackRow?: any): Lesson
   const structuredMetadata = extractStructuredSlideMetadata(fallbackRow?.visual_config)
   const visual: SlideVisual | null = rawSlide?.visual ?? structuredMetadata?.visual ?? null
 
+  const resolvedHeadline = rawSlide?.headline ?? structuredMetadata?.headline ?? null
+
   return {
     id: rawSlide?.id ?? fallbackRow?.id,
     title: String(rawSlide?.title ?? fallbackRow?.title ?? `Slide ${order}`),
+    ...(resolvedHeadline ? { headline: String(resolvedHeadline) } : {}),
     content: normalizeSlideContent(rawSlide?.content, fallbackRow?.content),
     order,
     slideType: String(rawSlide?.slideType ?? rawSlide?.slide_type ?? fallbackRow?.slide_type ?? 'CONCEPT'),
@@ -291,6 +305,7 @@ function normalizeSlide(rawSlide: any, index: number, fallbackRow?: any): Lesson
     speakerNotes: rawSlide?.speakerNotes ?? rawSlide?.speaker_notes ?? fallbackRow?.speaker_notes ?? null,
     imageQuery: rawSlide?.imageQuery ?? rawSlide?.image_query ?? fallbackRow?.image_query ?? visual?.query ?? null,
     imageUrl: rawSlide?.imageUrl ?? visual?.asset?.url ?? null,
+    ...(rawSlide?.gammaImageUrl ? { gammaImageUrl: String(rawSlide.gammaImageUrl) } : {}),
     visualMetadata: normalizeVisualMetadata(rawSlide?.visualMetadata, fallbackRow)
       ?? (visual?.family === 'photo' || visual?.family === 'illustration'
         ? { visualType: visual.family === 'photo' ? 'stock_photo' : 'illustration', visualConfig: { imageQuery: visual.query ?? null }, generatedBy: visual.asset?.provider ?? null }
@@ -348,6 +363,18 @@ export function normalizeLessonDeck(input: any, fallback?: Partial<LessonDeck & 
     subject
   )
 
+  const rawEngine = (
+    lesson?.meta?.engine
+    ?? input?.meta?.engine
+    ?? fallback?.meta?.engine
+    ?? (input as any)?.engine
+    ?? 'core'
+  )
+  const normalizedEngine: DeckEngine =
+    typeof rawEngine === 'string' && ['gamma', 'advanced'].includes(rawEngine.trim().toLowerCase())
+      ? 'gamma'
+      : 'core'
+
   const meta: LessonMetadata = {
     lesson_id: lesson?.meta?.lesson_id ?? input?.meta?.lesson_id ?? fallback?.meta?.lesson_id,
     topic,
@@ -359,6 +386,18 @@ export function normalizeLessonDeck(input: any, fallback?: Partial<LessonDeck & 
       ?? input?.meta?.pedagogical_model
       ?? fallback?.meta?.pedagogical_model
       ?? 'I_DO_WE_DO_YOU_DO',
+    engine: normalizedEngine,
+    gammaId: lesson?.meta?.gammaId ?? input?.meta?.gammaId ?? fallback?.meta?.gammaId ?? null,
+    gammaUrl: lesson?.meta?.gammaUrl ?? input?.meta?.gammaUrl ?? fallback?.meta?.gammaUrl ?? null,
+    gammaEmbedUrl: lesson?.meta?.gammaEmbedUrl ?? input?.meta?.gammaEmbedUrl ?? fallback?.meta?.gammaEmbedUrl ?? null,
+    exportUrl: lesson?.meta?.exportUrl ?? input?.meta?.exportUrl ?? fallback?.meta?.exportUrl ?? null,
+    ...(Array.isArray(lesson?.meta?.gammaSlideImages ?? input?.meta?.gammaSlideImages ?? fallback?.meta?.gammaSlideImages)
+      ? {
+          gammaSlideImages: asArray<string>(
+            lesson?.meta?.gammaSlideImages ?? input?.meta?.gammaSlideImages ?? fallback?.meta?.gammaSlideImages
+          ),
+        }
+      : {}),
     created_at: lesson?.meta?.created_at
       ?? input?.meta?.created_at
       ?? fallback?.meta?.created_at

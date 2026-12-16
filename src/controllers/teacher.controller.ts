@@ -17,6 +17,14 @@ import {
 
 const AI_SERVICE_URL = process.env.AI_SERVICE_URL
 const AI_SERVICE_TIMEOUT = parseInt(process.env.AI_SERVICE_TIMEOUT || '120000', 10) // 2 minutes for AI generation
+const GAMMA_MAX_SLIDES = 10
+
+function normalizeDeckEngine(rawEngine: unknown): 'core' | 'gamma' {
+  if (typeof rawEngine === 'string' && ['gamma', 'advanced'].includes(rawEngine.trim().toLowerCase())) {
+    return 'gamma'
+  }
+  return 'core'
+}
 
 // Create centralized axios client - DO NOT HARDCODE localhost!
 const aiClient = AI_SERVICE_URL ? axios.create({
@@ -132,6 +140,25 @@ function assertOriginalSlidesPreserved(
   }
 }
 
+function isPlaceholderOrEmptyDeck(
+  slides: Array<{ content?: string | null }> | undefined | null
+): boolean {
+  if (!Array.isArray(slides) || slides.length === 0) {
+    return true
+  }
+
+  return slides.some((slide) => {
+    const normalized = (slide?.content || '').trim().toLowerCase()
+    if (!normalized) {
+      return true
+    }
+    return (
+      normalized.includes('content generation in progress. please regenerate this slide.') ||
+      normalized.endsWith('content placeholder')
+    )
+  })
+}
+
 export const generateDeck = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const errors = validationResult(req)
@@ -141,10 +168,23 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       return res.status(400).json({ errors: errors.array() })
     }
 
-    const { topics, topic, subject, gradeLevel, chapter, level, theme, additionalInstructions, forceRegenerate = false } = req.body
+    const {
+      topics,
+      topic,
+      subject,
+      gradeLevel,
+      chapter,
+      level,
+      theme,
+      engine,
+      numSlides: requestedNumSlides,
+      additionalInstructions,
+      forceRegenerate = false,
+    } = req.body
     const userId = req.user!.id
     const schoolId = req.user!.school_id || null
     const resolvedTheme = resolveDeckTheme(theme, subject)
+    const requestedEngine = normalizeDeckEngine(engine)
 
     // Handle both formats: topics array (new) or single topic (legacy)
     // Validate topics is an array
@@ -161,22 +201,33 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
     }
 
     // Calculate number of slides: 5 per topic + 1 summary
-    // Per topic: Definition, Details, Basic Q, Hard Q, Olympiad Q
-    const numSlides = topicsArray.length * 5 + 1
+    // Enforce strict max 10 slides per generation when Gamma AI (Advanced Engine) is selected
+    const baseNumSlides = topicsArray.length * 5 + 1
+    const parsedRequestedSlides =
+      typeof requestedNumSlides === 'number' && Number.isFinite(requestedNumSlides) && requestedNumSlides > 0
+        ? Math.floor(requestedNumSlides)
+        : baseNumSlides
+    const numSlides = requestedEngine === 'gamma'
+      ? Math.min(parsedRequestedSlides, GAMMA_MAX_SLIDES)
+      : baseNumSlides
 
-    // 1. Check for existing deck (Smart Caching) - match by source_chapter
+    // 1. Check for existing deck (Smart Caching) - match by source_chapter and engine
     // Skip caching for differentiated levels (SUPPORT, EXTENSION) - only cache CORE
     const shouldUseCache = !forceRegenerate && chapter && (!level || level === 'CORE')
 
     if (shouldUseCache) {
       const existingDeck = await query(
-        'SELECT * FROM decks WHERE created_by = $1 AND subject = $2 AND grade_level = $3 AND source_chapter = $4 ORDER BY created_at DESC LIMIT 1',
+        'SELECT * FROM decks WHERE created_by = $1 AND subject = $2 AND grade_level = $3 AND source_chapter = $4 ORDER BY created_at DESC LIMIT 5',
         [userId, subject, gradeLevel, chapter]
       )
 
-      if (existingDeck.rows.length > 0) {
-        const cachedDeck = await fetchDeckWithSlides(existingDeck.rows[0].id, schoolId)
-        if (cachedDeck) {
+      for (const row of existingDeck.rows) {
+        const cachedDeck = await fetchDeckWithSlides(row.id, schoolId)
+        if (!cachedDeck || isPlaceholderOrEmptyDeck(cachedDeck.slides)) {
+          continue
+        }
+        const cachedEngine = normalizeDeckEngine(cachedDeck.meta?.engine)
+        if (cachedEngine === requestedEngine) {
           return res.json(cachedDeck)
         }
       }
@@ -191,6 +242,10 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       )
     }
 
+    const requestTimeout = requestedEngine === 'gamma'
+      ? Math.max(AI_SERVICE_TIMEOUT, parseInt(process.env.GAMMA_SERVICE_TIMEOUT || '180000', 10))
+      : AI_SERVICE_TIMEOUT
+
     // Call AI service with structured prompt for topics
     let aiResponse
     try {
@@ -200,17 +255,23 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
         gradeLevel,
         chapter,
         numSlides,
+        engine: requestedEngine,
         level: level || 'CORE', // Pass differentiation level (SUPPORT, CORE, EXTENSION)
         theme: resolvedTheme,
         additionalInstructions,
         structuredFormat: true, // Signal to use new structured format
       }, {
-        timeout: AI_SERVICE_TIMEOUT
+        timeout: requestTimeout
       })
     } catch (aiError: any) {
       console.error('AI service error:', aiError.response?.data || aiError.message)
+      const detail = aiError.response?.data?.detail || aiError.response?.data?.message
+      const fallbackMessage =
+        aiError.code === 'ECONNABORTED' || aiError.code === 'ETIMEDOUT'
+          ? 'Deck generation timed out. Please try again.'
+          : 'AI service temporarily unavailable. Please try again later.'
       throw new AppError(
-        aiError.response?.data?.detail || 'AI service temporarily unavailable. Please try again later.',
+        detail || fallbackMessage,
         503,
         'AI_SERVICE_ERROR'
       )
@@ -226,6 +287,15 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       title: aiResponse.data?.title || topicsArray.join(', '),
       theme: resolvedTheme,
     })
+
+    if (isPlaceholderOrEmptyDeck(lesson.slides)) {
+      throw new AppError(
+        'Deck generation failed because slide content could not be generated. Please try again.',
+        502,
+        'AI_GENERATION_INCOMPLETE'
+      )
+    }
+
     const deckTitle = aiResponse.data?.title || lesson.meta.topic
 
     const deck = await insertStructuredDeck({
@@ -245,6 +315,7 @@ export const generateDeck = async (req: AuthRequest, res: Response, next: NextFu
       gradeLevel,
       chapter,
       numSlides,
+      engine: requestedEngine,
     })
 
     res.json(buildCanonicalDeckResponse(deck, lesson))
@@ -1406,6 +1477,61 @@ export const deleteTopic = async (req: AuthRequest, res: Response, next: NextFun
     const schoolId = req.user!.school_id || null
     await query('DELETE FROM topics WHERE id = $1 AND school_id = $2', [id, schoolId])
     res.json({ message: 'Topic deleted successfully' })
+  } catch (error) {
+    next(error)
+  }
+}
+
+// Phase 4: per-slide visual repair (replace/regenerate/remove/switch).
+// Delegates resolution to ai-service, persists returned slide visual.
+export const repairDeckSlideVisual = async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const errors = validationResult(req)
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() })
+    }
+    if (!aiClient) {
+      throw new AppError('AI service not configured', 503, 'AI_SERVICE_NOT_CONFIGURED')
+    }
+    const { deckId, slideId, action, query: visualQuery, family } = req.body
+    const schoolId = req.user!.school_id || null
+    const currentDeck = await fetchDeckWithSlides(String(deckId), schoolId)
+    if (!currentDeck) {
+      throw new AppError('Deck not found', 404, 'DECK_NOT_FOUND')
+    }
+    const targetSlide = currentDeck.lesson.slides.find((slide) => slide.id === slideId)
+    if (!targetSlide) {
+      throw new AppError('Slide not found', 404, 'DECK_SLIDE_NOT_FOUND')
+    }
+    const { data } = await aiClient.post('/api/deck/slides/visual-repair', {
+      slide: targetSlide,
+      action,
+      query: visualQuery || null,
+      family: family || null,
+      subject: currentDeck.subject || '',
+    })
+    const repairedSlide = data?.slide
+    if (!repairedSlide) {
+      throw new AppError('Visual repair failed', 502, 'VISUAL_REPAIR_FAILED')
+    }
+    const nextSlides = currentDeck.lesson.slides.map((slide) =>
+      slide.id === slideId ? { ...slide, ...repairedSlide, id: slide.id } : slide,
+    )
+    const normalizedLesson = normalizeLessonDeck({
+      lesson: { meta: currentDeck.lesson.meta, structure: currentDeck.lesson.structure, slides: nextSlides },
+    }, {
+      subject: currentDeck.subject,
+      gradeLevel: currentDeck.grade_level,
+      topic: currentDeck.lesson.meta.topic,
+      title: currentDeck.title,
+      theme: currentDeck.lesson.meta.theme,
+    })
+    const updatedDeck = await updateStructuredDeck({
+      deckId: String(deckId),
+      title: currentDeck.title,
+      lesson: normalizedLesson,
+    })
+    res.json(buildCanonicalDeckResponse(updatedDeck, normalizedLesson))
   } catch (error) {
     next(error)
   }
